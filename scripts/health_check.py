@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
+import urllib.parse
 import urllib.request
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
@@ -56,6 +58,39 @@ def check_stripchat() -> None:
     print(f"PASS Stripchat male rooms with stream urls: {len(male)}")
 
 
+def player_hash(value: str) -> str:
+    """Match the embed player: four 8-digit hex chunks, each written in base 36."""
+    if len(value) != 32 or any(char not in "0123456789abcdefABCDEF" for char in value):
+        raise RuntimeError("Eporner embed hash is not the 32-character player hash")
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+    def base36(number: int) -> str:
+        if number == 0:
+            return "0"
+        chars: list[str] = []
+        while number:
+            number, remainder = divmod(number, 36)
+            chars.append(digits[remainder])
+        return "".join(reversed(chars))
+
+    return "".join(base36(int(value[start:start + 8], 16)) for start in range(0, 32, 8))
+
+
+def fetch_text(url: str, referer: str, accept: str) -> str:
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA,
+            "Accept": accept,
+            "Referer": referer,
+        },
+    )
+    with urllib.request.urlopen(request, timeout=25) as response:
+        if response.status != 200:
+            raise RuntimeError(f"HTTP {response.status}")
+        return response.read(200_000).decode("utf-8", "replace")
+
+
 def check_eporner() -> None:
     payload = fetch_json(
         "https://www.eporner.com/api/v2/video/search/"
@@ -69,11 +104,49 @@ def check_eporner() -> None:
         if isinstance(video, dict)
         and video.get("title")
         and isinstance(video.get("embed"), str)
-        and video["embed"].startswith("http")
+        and video["embed"].startswith("https://")
     ]
     if len(kept) < 10:
         raise RuntimeError(f"Eporner: only {len(kept)} gay videos with embed urls")
-    print(f"PASS Eporner gay videos: {len(kept)}")
+    embed = kept[0]["embed"]
+    html = fetch_text(embed, "https://www.eporner.com/", "text/html")
+    vid = re.search(r"EP\.video\.player\.vid\s*=\s*'([A-Za-z0-9]+)'", html)
+    digest = re.search(r"EP\.video\.player\.hash\s*=\s*'([0-9a-fA-F]{32})'", html)
+    if not vid or not digest:
+        raise RuntimeError("Eporner: embed page has no player id and hash")
+    query = urllib.parse.urlencode({
+        "hash": player_hash(digest.group(1)),
+        "domain": "www.eporner.com",
+        "pixelRatio": "1",
+        "playerWidth": "1920",
+        "playerHeight": "1080",
+        "fallback": "false",
+        "embed": "true",
+        "supportedFormats": "mp4,hls",
+        "_": "1",
+    })
+    playlist_url = f"https://www.eporner.com/xhr/video/{vid.group(1)}?{query}"
+    request = urllib.request.Request(
+        playlist_url,
+        headers={
+            "User-Agent": UA,
+            "Accept": "application/json",
+            "Referer": embed,
+            "X-Requested-With": "XMLHttpRequest",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=25) as response:
+        playlist = json.loads(response.read(200_000))
+    if not isinstance(playlist, dict) or playlist.get("available") is False:
+        raise RuntimeError("Eporner: player playlist is not available")
+    mp4 = playlist.get("sources", {}).get("mp4") if isinstance(playlist.get("sources"), dict) else None
+    playable = [
+        item for item in (mp4.values() if isinstance(mp4, dict) else [])
+        if isinstance(item, dict) and isinstance(item.get("src"), str) and item["src"].startswith("https://")
+    ]
+    if not playable:
+        raise RuntimeError("Eporner: player playlist has no mp4 file")
+    print(f"PASS Eporner gay videos: {len(kept)}; player playlist mp4 files: {len(playable)}")
 
 
 def main() -> int:
