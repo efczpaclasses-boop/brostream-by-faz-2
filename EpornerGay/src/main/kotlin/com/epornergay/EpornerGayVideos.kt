@@ -5,13 +5,19 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.newExtractorLink
 import java.net.URLEncoder
 import java.util.BitSet
 
 /**
  * Gay videos from the official Eporner API v2 search method:
  * `gay=2` (only gay), `lq=0` (low quality excluded), and an `order` value.
- * The catalogue link is the `embed` iframe URL from the response.
+ * The catalogue link is the `embed` iframe URL from the response. Playback
+ * uses that page's player id and hash, then the same `/xhr/video/` playlist
+ * the embed player requests. The playlist's mp4 and hls addresses are passed
+ * to CloudStream unchanged.
  *
  * The removed-id dump is about 150MB and is not downloaded: doing that from
  * the homepage cancelled every row on Google TV. Pages are shown unfiltered.
@@ -21,6 +27,8 @@ object EpornerGayVideos {
     private const val SEARCH = "https://www.eporner.com/api/v2/video/search/"
     private const val PAGE_SIZE = 30
     private const val MARKER = "ep_gay"
+    private const val USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
 
     val ORDERS = listOf(
         "top-weekly" to "Top this week",
@@ -160,11 +168,133 @@ object EpornerGayVideos {
     }
 
     /**
-     * The API's playback field is an iframe URL, not a media file. The details
-     * page opens that URL. No media file is extracted from the embed page.
+     * The search API's `embed` field is an iframe page. That page publishes the
+     * player id and hash, and the player turns them into `/xhr/video/{id}`.
+     * The JSON playlist is what the embed plays; those file addresses are the
+     * links handed to CloudStream.
      */
-    @Suppress("UNUSED_PARAMETER")
-    suspend fun loadLinks(data: String, callback: (ExtractorLink) -> Unit): Boolean = false
+    suspend fun loadLinks(data: String, callback: (ExtractorLink) -> Unit): Boolean {
+        val item = runCatching { mapper.readValue<Item>(data) }.getOrNull()
+            ?.takeIf { it.kind == MARKER && it.embedUrl.startsWith("https://") }
+            ?: return false
+        val html = runCatching {
+            app.get(item.embedUrl, headers = pageHeaders(item.embedUrl), timeout = 25).text
+        }.getOrNull() ?: return false
+        val config = playerConfig(html) ?: return false
+        val playlist = playlistUrl(config.vid, config.hash) ?: return false
+        val body = runCatching {
+            app.get(playlist, headers = playlistHeaders(item.embedUrl), timeout = 25).text
+        }.getOrNull() ?: return false
+        val sources = playableSources(body)
+        if (sources.isEmpty()) return false
+        sources.forEach { source ->
+            callback(
+                newExtractorLink(
+                    "Eporner",
+                    source.label,
+                    source.url,
+                    if (source.hls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO,
+                ) {
+                    referer = item.embedUrl
+                    quality = source.height.takeIf { it > 0 } ?: Qualities.Unknown.value
+                    headers = mapOf("User-Agent" to USER_AGENT, "Referer" to item.embedUrl)
+                },
+            )
+        }
+        return true
+    }
+
+    internal data class PlayerConfig(val vid: String, val hash: String)
+
+    internal data class PlayableSource(
+        val label: String,
+        val url: String,
+        val hls: Boolean,
+        val height: Int,
+    )
+
+    /** Same 8-hex-digit base36 join the embed player applies to `EP.video.player.hash`. */
+    internal fun playerHash(hash: String): String? {
+        if (!hash.matches(Regex("[0-9a-fA-F]{32}"))) return null
+        return (0 until 32 step 8).joinToString("") { start ->
+            hash.substring(start, start + 8).toLong(16).toString(36)
+        }
+    }
+
+    internal fun playerConfig(html: String): PlayerConfig? {
+        val vid = Regex("""EP\.video\.player\.vid\s*=\s*['"]([A-Za-z0-9]+)['"]""")
+            .find(html)?.groupValues?.get(1)
+        val hash = Regex("""EP\.video\.player\.hash\s*=\s*['"]([0-9a-fA-F]{32})['"]""")
+            .find(html)?.groupValues?.get(1)
+        if (vid.isNullOrBlank() || hash == null) return null
+        return PlayerConfig(vid, hash)
+    }
+
+    internal fun playlistUrl(vid: String, hash: String, now: Long = System.currentTimeMillis()): String? {
+        if (!vid.matches(Regex("[A-Za-z0-9]+"))) return null
+        val encoded = playerHash(hash) ?: return null
+        return buildString {
+            append("https://www.eporner.com/xhr/video/")
+            append(vid)
+            append("?hash=")
+            append(URLEncoder.encode(encoded, "UTF-8"))
+            append("&domain=www.eporner.com&pixelRatio=1&playerWidth=1920&playerHeight=1080")
+            append("&fallback=false&embed=true&supportedFormats=")
+            append(URLEncoder.encode("mp4,hls", "UTF-8"))
+            append("&_=")
+            append(now)
+        }
+    }
+
+    internal fun playableSources(body: String): List<PlayableSource> {
+        val root = runCatching { mapper.readTree(body) }.getOrNull() ?: return emptyList()
+        val available = root.get("available")
+        if (available != null && available.isBoolean && !available.asBoolean()) return emptyList()
+        val sources = root.path("sources")
+        val found = mutableListOf<PlayableSource>()
+        val mp4 = sources.path("mp4")
+        if (mp4.isObject) {
+            mp4.fields().forEach { (label, node) ->
+                addSource(found, label, node, hls = false)
+            }
+        }
+        val hls = sources.path("hls")
+        if (hls.isObject) {
+            hls.fields().forEach { (label, node) ->
+                addSource(found, label, node, hls = true)
+            }
+        }
+        return found.sortedByDescending { it.height }
+    }
+
+    private fun addSource(
+        found: MutableList<PlayableSource>,
+        label: String,
+        node: JsonNode,
+        hls: Boolean,
+    ) {
+        val url = node.path("src").asText("")
+        if (!url.startsWith("https://")) return
+        val short = node.path("labelShort").asText("").ifBlank { label }
+        val height = Regex("(\\d{3,4})").find(short)?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("(\\d{3,4})").find(label)?.groupValues?.get(1)?.toIntOrNull()
+            ?: 0
+        val name = if (height > 0) "Eporner ${height}p" else "Eporner $short"
+        found += PlayableSource(name, url, hls, height)
+    }
+
+    private fun pageHeaders(referer: String) = mapOf(
+        "User-Agent" to USER_AGENT,
+        "Accept" to "text/html,application/xhtml+xml",
+        "Referer" to referer,
+    )
+
+    private fun playlistHeaders(referer: String) = mapOf(
+        "User-Agent" to USER_AGENT,
+        "Accept" to "application/json",
+        "Referer" to referer,
+        "X-Requested-With" to "XMLHttpRequest",
+    )
 
     private val NON_MALE_TITLE = Regex(
         "\\b(lesbian|shemale|trans|tranny|ladyboy|futa|tgirl|t-girl)\\b",

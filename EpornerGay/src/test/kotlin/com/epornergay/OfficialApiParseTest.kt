@@ -117,6 +117,43 @@ class OfficialApiParseTest {
         assertEquals(4.5, epornerRate(com.fasterxml.jackson.databind.node.TextNode("4.50")), 0.001)
     }
 
+    @Test fun `eporner player hash and playlist keep the embed player's file links`() {
+        val hash = "a3f0708e" + "a3f0708e" + "a3f0708e" + "a3f0708e"
+        assertEquals("19hjjwu19hjjwu19hjjwu19hjjwu", EpornerGayVideos.playerHash(hash))
+        assertNull(EpornerGayVideos.playerHash("short"))
+        val html = """
+            EP.video.player.vid = 'AbC123';
+            EP.video.player.hash = '$hash';
+        """.trimIndent()
+        val config = EpornerGayVideos.playerConfig(html)
+        assertEquals("AbC123", config?.vid)
+        assertEquals(hash, config?.hash)
+        assertNull(EpornerGayVideos.playerConfig("EP.video.player.vid = 'AbC123';"))
+        val playlist = EpornerGayVideos.playlistUrl("AbC123", hash, now = 5)
+        assertNotNull(playlist)
+        assertTrue(playlist!!.startsWith("https://www.eporner.com/xhr/video/AbC123?"))
+        assertTrue(playlist.contains("hash=19hjjwu19hjjwu19hjjwu19hjjwu"))
+        assertTrue(playlist.contains("embed=true"))
+        assertTrue(playlist.contains("_=5"))
+        assertNull(EpornerGayVideos.playlistUrl("../etc", hash, now = 5))
+        val sources = EpornerGayVideos.playableSources(
+            """
+            {"available":true,"sources":{
+              "mp4":{
+                "240p":{"labelShort":"240p","src":"https://cdn.example/low.mp4","type":"video/mp4"},
+                "720p HD":{"labelShort":"720p","src":"https://cdn.example/hd.mp4","type":"video/mp4"},
+                "bad":{"src":"notaurl"}
+              },
+              "hls":{"auto":{"src":"https://cdn.example/auto.m3u8","type":"application/x-mpegURL"}}
+            }}
+            """.trimIndent(),
+        )
+        assertEquals(listOf("Eporner 720p", "Eporner 240p", "Eporner auto"), sources.map { it.label })
+        assertEquals("https://cdn.example/hd.mp4", sources.first().url)
+        assertTrue(sources.last().hls)
+        assertTrue(EpornerGayVideos.playableSources("""{"available":false,"sources":{"mp4":{"240p":{"src":"https://cdn.example/low.mp4"}}}}""").isEmpty())
+    }
+
     @Test fun `pornhub keeps gay segment results and embed codes from the webmasters api`() {
         val categories = PornhubGayWebmasters.gayCategorySlugs(
             """{"categories":[{"id":"1","category":"amateur"},{"id":"2","category":"amateur-gay"},{"id":"3","category":"bear-gay"}]}""",
